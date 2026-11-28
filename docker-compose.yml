@@ -30,7 +30,7 @@ services:
       TZ: "${TZ:-UTC}"
     volumes:
       # ./data contains app/ (metadata) and library/ (your files).
-      - /mnt/usr/dnd:/data
+      - /mnt/user/dnd:/data
     security_opt:
       - no-new-privileges:true
     logging:
