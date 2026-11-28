@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>DM Gallery</title>
+  <meta name="description" content="A local, tag-first gallery for your files.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app">
+    <div class="mobile-scrim" id="mobileScrim"></div>
+    <aside class="sidebar" id="sidebar" aria-label="Gallery navigation">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-word"><b>DM</b> Gallery</span>
+        <button class="icon-btn mobile-only" id="sidebarClose" aria-label="Close navigation"></button>
+      </div>
+      <div class="sidebar-body" id="sidebarBody"></div>
+      <div class="sidebar-footer">
+        <button class="user-strip" id="accountBtn" type="button" hidden>
+          <span class="user-avatar" id="userAvatar"></span>
+          <span class="user-meta"><b id="userName"></b><small id="userRole"></small></span>
+          <span class="user-chevron" id="userChevron"></span>
+        </button>
+        <div class="footer-meta">
+          <div class="watch-state" id="watchState"></div>
+          <div class="footer-actions">
+            <button class="footer-btn" id="rescanBtn" title="Rescan library now"></button>
+            <button class="footer-btn" id="settingsBtn" title="Settings &amp; backup"></button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open navigation"></button>
+        <div class="searchbox" id="searchBox">
+          <span class="search-icon" aria-hidden="true"></span>
+          <input id="searchInput" type="search" placeholder="Search names, tags, descriptions…" autocomplete="off" spellcheck="false" aria-label="Search library">
+          <kbd class="search-kbd">/</kbd>
+          <button class="search-clear" id="searchClear" aria-label="Clear search" hidden></button>
+        </div>
+        <div class="topbar-actions">
+          <label class="select-wrap" title="Sort files">
+            <select id="sortSelect" aria-label="Sort files">
+              <option value="modified-desc">Newest first</option>
+              <option value="modified-asc">Oldest first</option>
+              <option value="added-desc">Recently added</option>
+              <option value="name-asc">Name A–Z</option>
+              <option value="name-desc">Name Z–A</option>
+              <option value="size-desc">Largest first</option>
+              <option value="rating-desc">Highest rated</option>
+              <option value="random">Shuffle</option>
+            </select>
+          </label>
+          <div class="segmented" role="group" aria-label="Layout">
+            <button id="gridBtn" class="seg-btn" aria-label="Grid view"></button>
+            <button id="listBtn" class="seg-btn" aria-label="List view"></button>
+          </div>
+          <button class="icon-btn" id="themeBtn" aria-label="Toggle light and dark theme"></button>
+          <button class="btn btn-primary add-btn" id="addBtn" title="Add files to the gallery">
+            <span class="btn-icon"></span><span class="btn-label">Add files</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content" id="content">
+        <div class="content-inner">
+          <div class="scan-banner" id="scanBanner" hidden></div>
+          <div class="view-head">
+            <div class="view-title-wrap">
+              <h1 id="viewTitle">All files</h1>
+              <p class="view-sub" id="viewSubtitle"></p>
+            </div>
+            <div class="view-actions" id="viewActions"></div>
+          </div>
+          <div class="filter-bar" id="filterBar" hidden></div>
+          <div class="gallery grid" id="gallery"></div>
+          <div class="gallery-empty" id="emptyState" hidden></div>
+          <div class="list-footer" id="listFooter" hidden></div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div class="selection-bar" id="selectionBar" hidden></div>
+  <div id="modalRoot"></div>
+  <div class="toast-stack" id="toastRoot" aria-live="polite"></div>
+  <div class="drop-overlay" id="dropOverlay" hidden>
+    <div class="drop-card">
+      <span class="drop-icon"></span>
+      <h2>Drop files to add them</h2>
+      <p id="dropTarget">They’ll be added to the gallery root.</p>
+    </div>
+  </div>
+  <input id="fileInput" type="file" multiple hidden>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Sign in · DM Gallery</title>
+  <meta name="description" content="Private sign-in for a DM Gallery library.">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/login.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-labelledby="authTitle">
+      <div class="auth-brand">
+        <span class="auth-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="m14.31 8 5.74 9.94M9.69 8h11.48M7.38 12l5.74-9.94M9.69 16 3.95 6.06M14.31 16H2.83m13.79-4-5.74 9.94"/>
+          </svg>
+        </span>
+        <span class="auth-brand-text"><b>DM</b> Gallery</span>
+      </div>
+
+      <div class="auth-loading" id="authLoading">
+        <span class="auth-spinner"></span>
+        <span>Checking access…</span>
+      </div>
+
+      <div id="authPanel" hidden>
+        <h1 id="authTitle">Sign in</h1>
+        <p class="auth-subtitle" id="authSubtitle">Enter your member profile to open the library.</p>
+
+        <form id="loginForm" class="auth-form">
+          <label class="auth-field">
+            <span>Name</span>
+            <input id="loginName" name="name" type="text" autocomplete="username" autocapitalize="words" spellcheck="false" required>
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <span class="password-wrap">
+              <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+              <button type="button" class="password-toggle" data-toggle-password="loginPassword" aria-label="Show password">Show</button>
+            </span>
+          </label>
+          <button class="auth-primary" id="loginSubmit" type="submit">Sign in</button>
+        </form>
+
+        <form id="setupForm" class="auth-form" hidden>
+          <div class="auth-callout">
+            <strong>First-time setup</strong>
+            <span>Create the administrator profile for this private library. You can add other members afterward.</span>
+          </div>
+          <label class="auth-field">
+            <span>Admin name</span>
+            <input id="setupName" name="name" type="text" autocomplete="username" spellcheck="false" maxlength="40" required>
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <span class="password-wrap">
+              <input id="setupPassword" name="password" type="password" autocomplete="new-password" minlength="8" required>
+              <button type="button" class="password-toggle" data-toggle-password="setupPassword" aria-label="Show password">Show</button>
+            </span>
+            <small>At least 8 characters.</small>
+          </label>
+          <label class="auth-field">
+            <span>Confirm password</span>
+            <input id="setupConfirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>
+          </label>
+          <label class="auth-field" id="setupTokenField" hidden>
+            <span>Setup token</span>
+            <input id="setupToken" name="setupToken" type="password" autocomplete="off" spellcheck="false">
+            <small>Provided by whoever deployed this server.</small>
+          </label>
+          <button class="auth-primary" id="setupSubmit" type="submit">Create admin profile</button>
+        </form>
+
+        <div class="auth-error" id="authError" role="alert" hidden></div>
+        <div class="auth-error auth-locked" id="setupLocked" hidden>
+          Setup is locked on this server. The server administrator needs to provide a setup token or create the first admin via server configuration.
+        </div>
+      </div>
+
+      <p class="auth-foot">Private library · Authorized members only</p>
+    </section>
+  </main>
+  <script src="/login.js" type="module"></script>
+</body>
+</html>

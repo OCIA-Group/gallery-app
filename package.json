@@ -1,0 +1,18 @@
+{
+  "name": "dm-gallery",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "A local, tag-first gallery for a folder of images, audio, PDFs and other files.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "reset-password": "node reset-password.mjs"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "sharp": "^0.33.5"
+  }
+}

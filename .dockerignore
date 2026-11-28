@@ -1,0 +1,11 @@
+node_modules
+data
+.env
+.git
+.gitignore
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+docker-compose.yml
+.env.example
