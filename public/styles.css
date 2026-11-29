@@ -326,9 +326,33 @@ h1, h2, h3, p { margin: 0; }
   font-size: 10px;
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
-  padding-right: 7px;
+  padding-right: 4px;
 }
 .folder-row.active .folder-count { color: var(--accent); }
+.folder-delete {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  margin-right: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, background 0.12s;
+}
+.folder-delete .icon { width: 13px; height: 13px; }
+.folder-row:hover .folder-delete,
+.folder-delete:focus,
+.folder-delete:focus-visible,
+.folder-row.active .folder-delete { opacity: 0.7; }
+.folder-delete:hover { opacity: 1; color: var(--danger); background: var(--danger-soft); }
+@media (hover: none) {
+  .folder-delete { opacity: 0.65; }
+}
 .folder-children { margin-left: 13px; padding-left: 2px; border-left: 1px solid var(--line); }
 
 /* Tags in sidebar */
@@ -1987,6 +2011,54 @@ h1, h2, h3, p { margin: 0; }
 .move-new-label { margin-bottom: 7px; font-size: 11px; font-weight: 600; color: var(--ink-2); }
 .move-new-controls { display: flex; gap: 6px; }
 .move-new-controls .text-input { flex: 1; height: 34px; min-width: 80px; }
+
+/* Delete folder dialog */
+.delete-folder-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 11px;
+}
+.delete-folder-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.delete-folder-icon.danger { color: var(--danger); background: var(--danger-soft); }
+.delete-folder-icon .icon { width: 19px; height: 19px; }
+.delete-folder-title { font-size: 12.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.delete-folder-sub { font-size: 10.5px; color: var(--ink-3); margin-top: 2px; }
+.folder-delete-copy { margin-top: 14px; font-size: 12px; color: var(--ink-2); line-height: 1.55; }
+.folder-delete-warning {
+  margin-top: 14px;
+  padding: 11px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 22%, var(--line));
+  border-radius: 9px;
+  background: var(--danger-soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.folder-delete-warning strong { display: block; margin-bottom: 3px; color: var(--danger); }
+.danger-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 14px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.danger-check input { margin: 2px 0 0; accent-color: var(--danger); flex: none; }
 
 /* Account & members */
 .profile-summary { display: flex; align-items: center; gap: 13px; padding: 15px; border: 1px solid var(--line); background: var(--card); border-radius: 12px; }

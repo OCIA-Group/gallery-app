@@ -80,6 +80,14 @@ export const api = {
   createFolder(parent, name) {
     return request('/api/folders', { method: 'POST', body: { parent, name } });
   },
+  inspectFolder(path) {
+    const p = new URLSearchParams({ path });
+    return request(`/api/folders/inspect?${p.toString()}`);
+  },
+  deleteFolder(path, recursive = false) {
+    const p = new URLSearchParams({ path, recursive: recursive ? '1' : '0' });
+    return request(`/api/folders?${p.toString()}`, { method: 'DELETE' });
+  },
   moveFiles(ids, targetFolder) {
     return request('/api/files/move', { method: 'POST', body: { ids, targetFolder } });
   },

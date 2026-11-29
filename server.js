@@ -219,6 +219,78 @@ function folderAbsolute(rel) {
   return abs;
 }
 
+function isInsideOrEqual(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function resolveFolderTarget(raw) {
+  const rel = sanitizeFolder(raw);
+  if (!rel) throw new HttpError(400, 'Choose a folder.');
+  if (rel.split('/').some((part) => part.startsWith('.'))) {
+    throw new HttpError(400, 'Hidden folders cannot be deleted from the gallery.');
+  }
+  const abs = folderAbsolute(rel);
+  if (abs === root) throw new HttpError(400, 'The library root cannot be deleted.');
+  if (isInsideOrEqual(abs, appDir) || isInsideOrEqual(abs, dataDir)) {
+    throw new HttpError(403, 'Application and data folders cannot be deleted.');
+  }
+  let stat;
+  try {
+    stat = await fsp.lstat(abs);
+  } catch {
+    throw new HttpError(404, 'Folder not found.');
+  }
+  if (stat.isSymbolicLink()) throw new HttpError(400, 'Symbolic-link folders cannot be deleted.');
+  if (!stat.isDirectory()) throw new HttpError(400, 'That path is not a folder.');
+  try {
+    const real = await fsp.realpath(abs);
+    const realRoot = await fsp.realpath(root);
+    if (real === realRoot || !isInsideOrEqual(real, realRoot)) {
+      throw new HttpError(403, 'Folder resolves outside the gallery.');
+    }
+    if (isInsideOrEqual(real, await fsp.realpath(appDir)) || isInsideOrEqual(real, await fsp.realpath(dataDir))) {
+      throw new HttpError(403, 'Application and data folders cannot be deleted.');
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(400, `Could not resolve folder: ${err.message}`);
+  }
+  return { rel, abs };
+}
+
+async function inspectFolder(abs) {
+  let files = 0;
+  let dirs = 0;
+  let size = 0;
+  const walk = async (dir) => {
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      throw new HttpError(400, `Could not read the folder: ${err.message}`);
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        files++;
+      } else if (entry.isDirectory()) {
+        dirs++;
+        await walk(full);
+      } else if (entry.isFile()) {
+        files++;
+        try {
+          size += (await fsp.stat(full)).size;
+        } catch {
+          // A file that disappeared mid-scan does not block inspection.
+        }
+      }
+    }
+  };
+  await walk(abs);
+  return { files, dirs, size, empty: files === 0 && dirs === 0 };
+}
+
 function dbPathTaken(relPath, excludeId) {
   const wanted = relPath.toLowerCase();
   return Object.values(store.files).some((f) => f.id !== excludeId && f.path.toLowerCase() === wanted);
@@ -501,6 +573,61 @@ async function handleApi(req, res, url, pathname) {
     revision++;
     await store.flush();
     return jsonResponse(res, 201, { folder: folderRel, name });
+  }
+
+  if (pathname === '/api/folders/inspect' && method === 'GET') {
+    requireAdmin(req);
+    const folder = await resolveFolderTarget(url.searchParams.get('path') || '');
+    const stats = await inspectFolder(folder.abs);
+    return jsonResponse(res, 200, {
+      path: folder.rel,
+      name: folder.rel.split('/').pop(),
+      ...stats,
+    });
+  }
+
+  if (pathname === '/api/folders' && method === 'DELETE') {
+    requireAdmin(req);
+    const folder = await resolveFolderTarget(url.searchParams.get('path') || '');
+    const recursive = ['1', 'true'].includes(String(url.searchParams.get('recursive') || '').toLowerCase());
+    const stats = await inspectFolder(folder.abs);
+    if (!stats.empty && !recursive) {
+      throw new HttpError(409, 'This folder is not empty. Confirm deleting its contents to continue.');
+    }
+
+    try {
+      if (stats.empty) await fsp.rmdir(folder.abs);
+      else await fsp.rm(folder.abs, { recursive: true, force: false });
+    } catch (err) {
+      throw new HttpError(400, `Could not delete the folder: ${err.message}`);
+    }
+
+    const prefix = `${folder.rel}/`;
+    const removedIds = [];
+    for (const [id, file] of Object.entries(store.files)) {
+      if (file.path === folder.rel || file.path.startsWith(prefix)) {
+        delete store.files[id];
+        removedIds.push(id);
+      }
+    }
+    for (const favorites of Object.values(store.db.favorites || {})) {
+      for (const id of removedIds) delete favorites[id];
+    }
+    store.db.meta.directories = (store.db.meta.directories || [])
+      .filter((dir) => dir !== folder.rel && !dir.startsWith(prefix));
+    store.scheduleSave();
+    revision++;
+    await store.flush();
+    thumbs.cleanup().catch((err) => console.warn('[thumbs] cleanup failed:', err.message));
+    console.log(`[folders] ${req.user.name} deleted "${folder.rel}" (${stats.files} files, ${stats.dirs} subfolders)`);
+
+    return jsonResponse(res, 200, {
+      deleted: folder.rel,
+      files: stats.files,
+      dirs: stats.dirs,
+      size: stats.size,
+      removedRecords: removedIds.length,
+    });
   }
 
   if (pathname === '/api/files/move' && method === 'POST') {

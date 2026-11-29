@@ -672,11 +672,13 @@ function folderNodeHTML(node, filters) {
   const active = filters.folder === node.path;
   const kids = node.children || [];
   const hasKids = kids.length > 0;
+  const canDelete = Boolean(state.me?.isAdmin);
   return `
     <div class="folder-row${active ? ' active' : ''}">
       <button class="folder-toggle${collapsed ? '' : ' open'}${hasKids ? '' : ' empty'}" type="button" data-side-action="toggle-folder" data-value="${esc(node.path)}" aria-label="${collapsed ? 'Expand' : 'Collapse'} folder" ${hasKids ? '' : 'tabindex="-1"'}>${icon('chevronRight')}</button>
       <button class="folder-name" type="button" data-side-action="folder" data-value="${esc(node.path)}">${icon(active ? 'folderOpen' : 'folder')}<span>${esc(node.name)}</span></button>
       <span class="folder-count">${node.total}</span>
+      ${canDelete ? `<button class="folder-delete" type="button" data-side-action="delete-folder" data-value="${esc(node.path)}" aria-label="Delete folder ${esc(node.name)}" title="Delete folder">${icon('trash')}</button>` : ''}
     </div>
     ${hasKids && !collapsed ? `<div class="folder-children">${kids.map((kid) => folderNodeHTML(kid, filters)).join('')}</div>` : ''}`;
 }
@@ -1967,6 +1969,115 @@ function openNewFolderDialog() {
   setTimeout(() => nameInput.focus(), 60);
 }
 
+function openDeleteFolderDialog(folderPath) {
+  if (!state.me?.isAdmin) {
+    toast('Administrator access is required.', { type: 'error' });
+    return;
+  }
+  const folderName = folderPath.split('/').pop();
+  const modal = openModal({
+    title: 'Delete folder',
+    subtitle: folderPath,
+    body: '<div class="members-loading"><span class="spinner"></span>Checking folder…</div>',
+    footer: `
+      <button class="btn" type="button" data-modal-close>Cancel</button>
+      <button class="btn btn-danger" type="button" id="deleteFolderBtn" disabled>${icon('trash')}Delete folder</button>`,
+  });
+  const body = modal.body;
+  const deleteBtn = $('#deleteFolderBtn');
+
+  const finishDelete = async (stats) => {
+    deleteBtn.disabled = true;
+    deleteBtn.innerHTML = '<span class="spinner"></span>Deleting…';
+    try {
+      const result = await api.deleteFolder(folderPath, !stats.empty);
+      closeModal();
+      state.selection.clear();
+      state.anchorId = null;
+      renderSelectionBar();
+      const currentFolder = state.filters.folder;
+      const deletedPath = folderPath;
+      const filtersDeletedFolder = currentFolder === deletedPath
+        || (currentFolder !== '' && currentFolder.startsWith(`${deletedPath}/`));
+      await refreshState();
+      if (filtersDeletedFolder) {
+        const parent = deletedPath.includes('/') ? deletedPath.slice(0, deletedPath.lastIndexOf('/')) : '';
+        changeFilters({ view: 'all', folder: parent }, { scroll: true });
+      } else {
+        await reloadPreservingScroll();
+      }
+      const suffix = result.files || result.dirs
+        ? ` Removed ${result.files} ${plural(result.files, 'file')} and ${result.dirs} ${plural(result.dirs, 'subfolder')}.`
+        : '';
+      toast(`Deleted folder “${folderName}”.${suffix}`, { type: 'success', timeout: 4500 });
+    } catch (err) {
+      toast(err.message, { type: 'error' });
+      deleteBtn.disabled = false;
+      deleteBtn.innerHTML = `${icon('trash')}Delete folder`;
+    }
+  };
+
+  const render = (stats) => {
+    if (stats.empty) {
+      body.innerHTML = `
+        <div class="delete-folder-summary">
+          <span class="delete-folder-icon">${icon('folderOpen')}</span>
+          <div>
+            <div class="delete-folder-title">${esc(folderPath)}</div>
+            <div class="delete-folder-sub">Empty folder</div>
+          </div>
+        </div>
+        <p class="folder-delete-copy">This removes only the empty folder. No files will be deleted.</p>`;
+      deleteBtn.disabled = false;
+      deleteBtn.innerHTML = `${icon('trash')}Delete folder`;
+      deleteBtn.onclick = () => finishDelete(stats);
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="delete-folder-summary">
+        <span class="delete-folder-icon danger">${icon('alert')}</span>
+        <div>
+          <div class="delete-folder-title">${esc(folderPath)}</div>
+          <div class="delete-folder-sub">${stats.files.toLocaleString()} ${plural(stats.files, 'file')} · ${stats.dirs.toLocaleString()} ${plural(stats.dirs, 'subfolder')} · ${formatBytes(stats.size)}</div>
+        </div>
+      </div>
+      <div class="folder-delete-warning">
+        <strong>This permanently deletes the folder and everything inside it.</strong>
+        Hidden or unindexed files are included. Files are not sent to a recycle bin, and tags or favorites for deleted files are removed.
+      </div>
+      <label class="danger-check">
+        <input type="checkbox" id="deleteFolderAck">
+        <span>I understand that all files in this folder and its subfolders will be permanently deleted.</span>
+      </label>
+      <div class="field" style="margin-top:14px">
+        <label class="field-label" for="deleteFolderConfirm">Type <strong>${esc(folderName)}</strong> to confirm</label>
+        <input class="text-input" id="deleteFolderConfirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(folderName)}">
+      </div>`;
+
+    const ack = $('#deleteFolderAck');
+    const confirm = $('#deleteFolderConfirm');
+    deleteBtn.innerHTML = `${icon('trash')}Delete folder and contents`;
+    const update = () => {
+      deleteBtn.disabled = !(ack.checked && confirm.value.trim().toLowerCase() === folderName.toLowerCase());
+    };
+    ack.addEventListener('change', update);
+    confirm.addEventListener('input', update);
+    update();
+    deleteBtn.onclick = () => {
+      if (deleteBtn.disabled) return;
+      finishDelete(stats);
+    };
+  };
+
+  api.inspectFolder(folderPath)
+    .then(render)
+    .catch((err) => {
+      body.innerHTML = `<div class="folder-delete-warning">${esc(err.message || 'Could not inspect this folder.')}</div>`;
+      deleteBtn.disabled = true;
+    });
+}
+
 function openMoveDialog(ids, { fromLightbox = false } = {}) {
   const uniqueIds = [...new Set((ids || []).filter(Boolean))];
   if (!uniqueIds.length) return;
@@ -2822,6 +2933,8 @@ function bindEvents() {
       openTagManager();
     } else if (action === 'new-folder') {
       openNewFolderDialog();
+    } else if (action === 'delete-folder') {
+      openDeleteFolderDialog(value);
     }
   });
 

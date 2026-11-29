@@ -20,7 +20,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY server.js reset-password.mjs ./
 COPY lib ./lib
 COPY public ./public
-COPY README.md ./
+COPY README.md PORTAINER.md ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh \
     && mkdir -p /data/app /data/library
