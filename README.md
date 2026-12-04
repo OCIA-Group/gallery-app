@@ -12,7 +12,14 @@ route requires an authenticated session.
 - **Favorites are private to each member.**
 - **Members** can browse, upload, move, tag and rate across the whole library.
 - **Administrators** can additionally manage member profiles, download metadata backups,
-  remove missing-file entries and clear the thumbnail cache.
+  remove missing-file entries, delete files and folders, move folders, and clear the thumbnail
+  cache.
+- **Home** opens on the library root: top-level folder tiles plus any files stored there.
+  Searching from Home searches the whole library.
+- The gallery grid can show **3 to 8 columns**, remembered per browser.
+- Tag suggestions are ordered by **most recently used**.
+- **PDF cards show a thumbnail of the PDF's first page**, rendered by the server and cached
+  like image thumbnails.
 
 ---
 
@@ -44,6 +51,9 @@ route requires an authenticated session.
 - **`sharp`** is installed with the app. It has platform-specific binaries, so dependencies must
   be installed on the machine/OS where the app runs. Do not copy `node_modules` from Windows to
   Linux (or vice versa).
+- **PDF thumbnails** use `pdfjs-dist` plus the prebuilt `@napi-rs/canvas` package. Both are
+  installed with the app; no system Cairo/Pango libraries are required. PDF thumbnails need
+  Node 18.17 or newer and the same platform-specific install rules as `sharp`.
 - A writable **library folder** containing your media.
 - A writable **`gallery-app/data`** directory for metadata and thumbnails.
 - A modern browser.
@@ -271,7 +281,7 @@ lockout procedure in section 9.
 - `gallery-app` itself is skipped.
 - The app treats the media tree as the source of truth. It moves/renames files only when you use
   the Move/folder features. Files are deleted only when an administrator explicitly deletes a
-  folder and confirms deletion of its contents.
+  file, or deletes a folder and confirms deletion of its contents.
 
 ### Application data
 
@@ -280,8 +290,9 @@ By default inside `gallery-app/data/`. Override the location with `GALLERY_DATA_
 
 | Path | Contents |
 | --- | --- |
-| `data.json` | Members, password hashes, private favorites, tags, descriptions, ratings, indexed file metadata, folder list, session-signing secret |
+| `data.json` | Members, password hashes, private favorites, tags, descriptions, ratings, indexed file metadata (including SHA-256 content hashes), folder list, session-signing secret |
 | `thumbs/` | Generated WebP thumbnails; safe to delete, they regenerate |
+| `uploads/` | Temporary partial uploads; cleaned automatically after 24 hours and cleared at startup |
 | `backups/` | Automatic full `data.json` backups, last 14 kept |
 
 Security notes:
@@ -1007,7 +1018,7 @@ otherwise the proxy may point at the wrong port.
 
 ### Disk usage
 
-- Thumbnails live under `data/thumbs`.
+- Thumbnails live under `data/thumbs`. This includes generated PDF first-page thumbnails.
 - Settings → Clear thumbnail cache (admin) regenerates on demand.
 - Metadata grows slowly with file count/tags.
 - Media uses the library's own disk usage.
@@ -1027,6 +1038,53 @@ latency.
 
 ## 14. Folders, formats and shortcuts
 
+### Browsing
+
+- The app opens on **Home**, which lists top-level folders as tiles and shows files stored
+  directly in the library root. Selecting a folder tile filters the gallery to that folder.
+- Typing in search while on Home switches to **All files** so results cover the whole library.
+  Clearing all filters returns to Home.
+- The **columns** selector beside the sort menu sets the gallery grid between **3 and 8
+  columns**; the choice is remembered in the browser. Narrow screens automatically cap the
+  count so cards stay readable.
+- Tag pickers and “recent tags” suggestions list tags by **most recent use** first, then by
+  usage count and name. Using a tag on any file or in bulk updates its recency.
+- Image and PDF cards load cached WebP thumbnails. PDF thumbnails are rendered from the first
+  page on the server and regenerate if the PDF changes; if rendering fails, the card falls back
+  to the normal PDF placeholder icon.
+
+### Uploads
+
+- Members and administrators can upload **any file type**. The app does not filter by
+  extension; unknown extensions are indexed as **Other** and remain downloadable.
+- Uploads are sent in resumable chunks rather than one long request. The client starts at
+  2 MiB chunks, grows to 8 MiB when the connection allows it, and backs off to as little as
+  256 KiB if a proxy rejects a larger body. A dropped chunk is retried automatically.
+- Files are written to `data/uploads` first and moved into the library only after every byte
+  has arrived, so a failed upload does not leave a partial file in your media folders.
+- Every file is indexed with a **SHA-256 content hash**. An upload is rejected if a
+  non-missing file anywhere in the library already has the same hash, even under a different
+  name or folder. The error names the existing path.
+- Existing libraries are hashed in the background during the first scan after upgrading.
+  Files whose size and modification time have not changed keep their existing hash.
+- Duplicate prevention applies to uploads through the app. Files copied directly into the
+  library folder are still indexed by the scanner; they are not deleted automatically.
+- The per-file limit is **8 GiB**. Reverse proxies and CDNs can impose their own smaller
+  limits; chunking avoids most default limits, but a WAF rule that blocks a specific extension
+  must be changed on the proxy/host.
+- Large uploads no longer hit Node’s default five-minute request timeout.
+- Upload progress is shown as a percentage in the progress toast.
+
+### Deleting files
+
+- **Administrators** can delete files permanently. Select files and use **Delete** in the
+  selection bar, or open a file and use **Delete file** in the lightbox.
+- Deletion removes the file from disk, its database record, private favorites and generated
+  thumbnails. It cannot be undone; back up the library first.
+- Missing-file records can also be deleted this way, which is useful for cleaning up entries
+  whose originals were removed outside the app.
+- Members do not see delete controls and the API rejects non-admin deletion requests.
+
 ### Folder rules
 
 - Library root: `GALLERY_ROOT` or the parent of `gallery-app`.
@@ -1044,9 +1102,18 @@ latency.
 - Select files → **Move** to move them.
 - Lightbox → **Move to folder** for a single file.
 - New folders can be created inline in the move dialog.
-- Tags, descriptions, ratings and private favorites survive moves.
+- Tags, descriptions, ratings, private favorites and content hashes survive moves.
 - Name conflicts get a numeric suffix (`photo.jpg` → `photo (2).jpg`).
-- **Administrators** see a trash button on folder rows:
+- **Administrators** can right-click a folder row (or long-press it on touch devices) for
+  **Open folder**, **Move folder** and **Delete folder** actions. Keyboard users can press the
+  context-menu key or Shift+F10 while a folder name is focused.
+  - Moving a folder **reparents** it: the folder and everything inside it are moved under the
+    chosen destination. File paths and folder metadata are updated in place.
+  - A folder cannot be moved into itself or one of its descendants.
+  - A destination that already contains a folder with the same name is rejected; folders are
+    never merged automatically.
+  - Moves across different filesystems are rejected. Move on disk and rescan instead.
+- **Administrators** can delete folders from that same context menu:
   - Empty folders are removed directly after a simple confirmation.
   - Non-empty folders require an explicit “delete contents” checkbox and typing the folder
     name to confirm.
@@ -1123,7 +1190,22 @@ Section 9. Use another admin, or `reset-password.mjs` if you are the only admin.
 ### 413 Request Entity Too Large
 
 Raise the reverse proxy body limit (Nginx `client_max_body_size`; Caddy default is larger).
-The app allows up to 8 GiB per upload.
+The app allows up to 8 GiB per file. Uploads are chunked, so the proxy only needs to accept the
+current chunk (initially 2 MiB, backing off to 256 KiB).
+
+### Upload fails instantly with "Failed to fetch"
+
+- The app uploads in chunks. If it fails before any progress appears, the request is usually
+  being blocked **before it reaches Node** — a reverse proxy/CDN body limit, a WAF rule, or a
+  firewall. Check the server log for `[upload] … started`; if that line never appears, inspect
+  the proxy/host.
+- Some hosts block specific extensions (for example executables or archives) even though DM
+  Gallery accepts every file type. Allow the extension in the host/WAF or store it in a
+  permitted archive format.
+- If progress starts and then fails, the client automatically retries smaller chunks. Persistent
+  failures usually mean a proxy timeout, a connection limit, or an unstable network.
+- `GALLERY_ROOT` must be writable by the account running the server, and `data/uploads` must
+  have free space for temporary uploads.
 
 ### npm install / sharp errors
 
@@ -1131,6 +1213,12 @@ The app allows up to 8 GiB per upload.
 - Use a supported Node LTS.
 - Delete `node_modules` and run `npm ci --omit=dev` again.
 - Check network/proxy access to the npm registry.
+
+### Upload says the file is a duplicate
+
+The upload's SHA-256 content hash matches an existing file somewhere in the library. The error
+message names the existing path. Remove or replace the existing file, or upload different
+content. Missing-file records do not block a re-upload.
 
 ### Large uploads time out behind Nginx
 

@@ -14,8 +14,8 @@ import {
   parseCookies, verifySession, sessionCookieValue, clearSessionCookie,
 } from './lib/auth.js';
 import {
-  HttpError, jsonResponse, readJsonBody, mimeFor, parseRange, clamp,
-  sanitizeFilename, toPosix, extOf, kindFor,
+  HttpError, jsonResponse, readJsonBody, mimeFor, parseRange, clamp, makeId,
+  sanitizeFilename, toPosix, extOf, kindFor, hashFile, fileFolder,
 } from './lib/util.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,8 +24,15 @@ const root = path.resolve(process.env.GALLERY_ROOT || path.join(__dirname, '..')
 const dataDir = path.resolve(process.env.GALLERY_DATA_DIR || path.join(__dirname, 'data'));
 const thumbsDir = path.join(dataDir, 'thumbs');
 const backupDir = path.join(dataDir, 'backups');
+const uploadsDir = path.join(dataDir, 'uploads');
 const publicDir = path.join(__dirname, 'public');
 const dataFile = path.join(dataDir, 'data.json');
+
+const UPLOAD_MAX_BYTES = 8 * 1024 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
+const uploads = new Map();
+let finalizeLock = Promise.resolve();
 
 if (!fs.existsSync(root)) {
   console.error(`Gallery root does not exist: ${root}`);
@@ -291,6 +298,31 @@ async function inspectFolder(abs) {
   return { files, dirs, size, empty: files === 0 && dirs === 0 };
 }
 
+async function resolveDestinationParent(raw) {
+  const rel = sanitizeFolder(raw);
+  if (rel.split('/').some((part) => part.startsWith('.'))) {
+    throw new HttpError(400, 'Hidden folders cannot be used as a destination.');
+  }
+  const abs = folderAbsolute(rel);
+  let stat;
+  try {
+    stat = await fsp.lstat(abs);
+  } catch {
+    throw new HttpError(404, 'The destination folder does not exist.');
+  }
+  if (stat.isSymbolicLink()) throw new HttpError(400, 'Symbolic-link folders cannot be used as a destination.');
+  if (!stat.isDirectory()) throw new HttpError(400, 'The destination is not a folder.');
+  const real = await fsp.realpath(abs);
+  const realRoot = await fsp.realpath(root);
+  if (real !== realRoot && !isInsideOrEqual(real, realRoot)) {
+    throw new HttpError(403, 'The destination resolves outside the gallery.');
+  }
+  if (isInsideOrEqual(real, await fsp.realpath(appDir)) || isInsideOrEqual(real, await fsp.realpath(dataDir))) {
+    throw new HttpError(403, 'Application and data folders cannot be used as a destination.');
+  }
+  return { rel, abs, real };
+}
+
 function dbPathTaken(relPath, excludeId) {
   const wanted = relPath.toLowerCase();
   return Object.values(store.files).some((f) => f.id !== excludeId && f.path.toLowerCase() === wanted);
@@ -317,6 +349,95 @@ function fileAbsolute(file) {
   const abs = path.resolve(root, file.path);
   if (!withinRoot(abs)) throw new HttpError(403, 'File path is outside the gallery.');
   return abs;
+}
+
+async function findDuplicateByHash(hash, size, excludeId = null) {
+  if (!hash) return null;
+  const unhashed = [];
+  for (const file of Object.values(store.files)) {
+    if (file.missing || file.id === excludeId) continue;
+    if (file.hash === hash) return file;
+    if (!file.hash && file.size === size) unhashed.push(file);
+  }
+  // Files indexed before hashing was introduced may not have a hash yet.
+  // Hash only same-size candidates instead of rescanning the whole library.
+  for (const file of unhashed) {
+    try {
+      const candidate = await hashFile(fileAbsolute(file));
+      if (!candidate) continue;
+      file.hash = candidate;
+      store.scheduleSave();
+      if (candidate === hash) return file;
+    } catch {
+      // Missing or unreadable files cannot be duplicates.
+    }
+  }
+  return null;
+}
+
+function duplicateUploadError(file) {
+  return new HttpError(409, `This file is already in the library as “${file.path}”. Duplicate uploads are not allowed.`);
+}
+
+function uploadFor(req, id) {
+  const upload = uploads.get(id);
+  if (!upload || upload.userId !== req.user.id) return null;
+  return upload;
+}
+
+async function drainRequest(req) {
+  try {
+    for await (const _chunk of req) { /* discard */ }
+  } catch {
+    // The client may have already gone away.
+  }
+}
+
+async function abortUpload(upload) {
+  if (!upload) return;
+  uploads.delete(upload.id);
+  await fsp.unlink(upload.tempPath).catch(() => {});
+}
+
+async function cleanupUploads({ all = false } = {}) {
+  let names;
+  try {
+    names = await fsp.readdir(uploadsDir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    const full = path.join(uploadsDir, name);
+    try {
+      const stat = await fsp.stat(full);
+      if (all || now - stat.mtimeMs > UPLOAD_TTL_MS) await fsp.unlink(full);
+    } catch {
+      // ignore individual cleanup errors
+    }
+  }
+  if (all) uploads.clear();
+}
+
+function withFinalizeLock(task) {
+  const run = finalizeLock.then(task, task);
+  finalizeLock = run.then(() => {}, () => {});
+  return run;
+}
+
+async function moveUploadedFile(tempPath, targetPath) {
+  try {
+    await fsp.rename(tempPath, targetPath);
+  } catch (err) {
+    if (err.code !== 'EXDEV') throw err;
+    try {
+      await fsp.copyFile(tempPath, targetPath);
+    } catch (copyErr) {
+      await fsp.unlink(targetPath).catch(() => {});
+      throw copyErr;
+    }
+    await fsp.unlink(tempPath).catch(() => {});
+  }
 }
 
 async function serveAbs(req, res, abs, opts = {}) {
@@ -630,6 +751,84 @@ async function handleApi(req, res, url, pathname) {
     });
   }
 
+  if (pathname === '/api/folders/move' && method === 'POST') {
+    requireAdmin(req);
+    const body = await readJsonBody(req);
+    const source = await resolveFolderTarget(body.path || '');
+    const target = await resolveDestinationParent(body.targetParent || '');
+    const sourceName = source.rel.split('/').pop();
+    const currentParent = source.rel.includes('/')
+      ? source.rel.slice(0, source.rel.lastIndexOf('/'))
+      : '';
+    if (target.rel === currentParent) {
+      throw new HttpError(400, 'That folder is already in this location.');
+    }
+
+    const sourceReal = await fsp.realpath(source.abs);
+    if (isInsideOrEqual(await fsp.realpath(appDir), sourceReal)
+      || isInsideOrEqual(await fsp.realpath(dataDir), sourceReal)) {
+      throw new HttpError(403, 'Folders containing the application or data cannot be moved.');
+    }
+    if (isInsideOrEqual(target.real, sourceReal)) {
+      throw new HttpError(400, 'A folder cannot be moved into itself or one of its descendants.');
+    }
+
+    const destRel = target.rel ? `${target.rel}/${sourceName}` : sourceName;
+    const destAbs = path.join(target.abs, sourceName);
+    if (fs.existsSync(destAbs)) {
+      throw new HttpError(409, `A folder named “${sourceName}” already exists in the destination.`);
+    }
+
+    try {
+      await fsp.rename(source.abs, destAbs);
+    } catch (err) {
+      if (err.code === 'EXDEV') {
+        throw new HttpError(400, 'That folder cannot be moved across filesystems. Move it on disk and rescan instead.');
+      }
+      throw new HttpError(400, `Could not move the folder: ${err.message}`);
+    }
+
+    const oldPrefix = source.rel;
+    const oldSlash = `${oldPrefix}/`;
+    let movedFiles = 0;
+    const dirs = store.db.meta.directories || [];
+    const remaining = [];
+    const movedDirs = [];
+    for (const dir of dirs) {
+      if (dir === oldPrefix) {
+        movedDirs.push(destRel);
+      } else if (dir.startsWith(oldSlash)) {
+        movedDirs.push(destRel + dir.slice(oldPrefix.length));
+      } else {
+        remaining.push(dir);
+      }
+    }
+    if (!movedDirs.includes(destRel)) movedDirs.push(destRel);
+
+    for (const file of Object.values(store.files)) {
+      if (!file.path.startsWith(oldSlash)) continue;
+      file.path = destRel + file.path.slice(oldPrefix.length);
+      file.folder = fileFolder(file.path);
+      movedFiles++;
+    }
+
+    store.db.meta.directories = [...new Set([...remaining, ...movedDirs])].sort();
+    store.addDirectory(target.rel);
+    store.scheduleSave();
+    revision++;
+    await store.flush();
+    console.log(`[folders] ${req.user.name} moved "${source.rel}" to "${destRel}" (${movedFiles} files)`);
+
+    return jsonResponse(res, 200, {
+      moved: true,
+      from: source.rel,
+      folder: destRel,
+      name: sourceName,
+      files: movedFiles,
+      dirs: movedDirs.length,
+    });
+  }
+
   if (pathname === '/api/files/move' && method === 'POST') {
     const body = await readJsonBody(req, 12 * 1024 * 1024);
     const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String))].filter(Boolean);
@@ -710,7 +909,7 @@ async function handleApi(req, res, url, pathname) {
   }
 
   m = /^\/api\/files\/([^/]+)$/.exec(pathname);
-  if (m && m[1] !== 'bulk' && m[1] !== 'move') {
+  if (m && m[1] !== 'bulk' && m[1] !== 'move' && m[1] !== 'delete') {
     const id = decodeURIComponent(m[1]);
     const file = store.getFile(id);
     if (!file) throw new HttpError(404, 'File not found.');
@@ -784,6 +983,80 @@ async function handleApi(req, res, url, pathname) {
     return jsonResponse(res, 200, { updated: files.length, tags: store.publicTags() });
   }
 
+  if (pathname === '/api/files/delete' && method === 'POST') {
+    requireAdmin(req);
+    const body = await readJsonBody(req, 4 * 1024 * 1024);
+    const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean))];
+    if (!ids.length) throw new HttpError(400, 'Choose at least one file to delete.');
+    const deleted = [];
+    const errors = [];
+
+    for (const id of ids) {
+      const file = store.getFile(id);
+      if (!file) {
+        errors.push({ id, error: 'File not found in the library.' });
+        continue;
+      }
+      let abs;
+      try {
+        abs = fileAbsolute(file);
+      } catch (err) {
+        errors.push({ id, name: file.name, error: err.message });
+        continue;
+      }
+      if (isInsideOrEqual(abs, appDir) || isInsideOrEqual(abs, dataDir)) {
+        errors.push({ id, name: file.name, error: 'Application and data files cannot be deleted.' });
+        continue;
+      }
+
+      try {
+        let stat;
+        try {
+          stat = await fsp.lstat(abs);
+        } catch (err) {
+          if (err.code === 'ENOENT') {
+            // The file is already gone from disk; drop its record.
+            delete store.files[id];
+            deleted.push({ id, name: file.name, path: file.path, missing: true });
+            continue;
+          }
+          throw err;
+        }
+        if (stat.isSymbolicLink()) {
+          throw new HttpError(400, 'Symbolic-link files cannot be deleted from the gallery.');
+        }
+        if (!stat.isFile()) throw new HttpError(400, 'The path is not a regular file.');
+
+        const real = await fsp.realpath(abs);
+        const realRoot = await fsp.realpath(root);
+        if (!isInsideOrEqual(real, realRoot)) {
+          throw new HttpError(403, 'File resolves outside the gallery.');
+        }
+        await fsp.unlink(abs);
+        delete store.files[id];
+        deleted.push({ id, name: file.name, path: file.path, missing: false });
+      } catch (err) {
+        errors.push({ id, name: file.name, error: err.message || 'Could not delete the file.' });
+      }
+    }
+
+    if (deleted.length) {
+      store.pruneFavorites();
+      store.scheduleSave();
+      revision++;
+      await store.flush();
+      thumbs.cleanup().catch((err) => console.warn('[thumbs] cleanup failed:', err.message));
+      console.log(`[files] ${req.user.name} deleted ${deleted.length} file(s): ${deleted.map((f) => f.path).join(', ')}`);
+    }
+
+    return jsonResponse(res, deleted.length ? 200 : 400, {
+      deleted: deleted.length,
+      files: deleted,
+      errors,
+      ...(deleted.length ? {} : { error: errors[0]?.error || 'No files were deleted.' }),
+    });
+  }
+
   if (pathname === '/api/upload' && method === 'POST') {
     const rawFolder = url.searchParams.get('folder') || '';
     const folder = sanitizeFolder(rawFolder);
@@ -812,23 +1085,248 @@ async function handleApi(req, res, url, pathname) {
       if (counter > 1000) throw new HttpError(409, 'Could not find a free filename.');
     }
 
-    let size = 0;
+    let stat;
     try {
       await pipeline(req, fs.createWriteStream(target, { flags: 'wx' }));
-      size = (await fsp.stat(target)).size;
+      stat = await fsp.stat(target);
     } catch (err) {
       try { await fsp.unlink(target); } catch { /* ignore */ }
       if (err && err.code === 'EEXIST') throw new HttpError(409, 'A file with that name already exists.');
       throw err;
     }
     const rel = toPosix(path.relative(root, target));
-    return jsonResponse(res, 201, {
-      ok: true,
-      path: rel,
-      name: path.basename(target),
-      kind: kindFor(extOf(path.basename(target))),
-      size,
+    const fileName = path.basename(target);
+    const ext = extOf(fileName);
+    let hash;
+    try {
+      hash = await hashFile(target);
+    } catch (err) {
+      await fsp.unlink(target).catch(() => {});
+      throw new HttpError(500, `Could not verify the uploaded file: ${err.message}`);
+    }
+
+    const result = await withFinalizeLock(async () => {
+      const existingAtPath = store.getFileByPath(rel);
+      const duplicate = await findDuplicateByHash(hash, stat.size, existingAtPath?.id || null);
+      if (duplicate) {
+        await fsp.unlink(target).catch(() => {});
+        throw duplicateUploadError(duplicate);
+      }
+      const existing = store.getFileByPath(rel);
+      let file;
+      if (existing) {
+        existing.hash = hash;
+        existing.size = stat.size;
+        existing.mtime = Math.floor(stat.mtimeMs);
+        existing.ctime = Math.floor(stat.birthtimeMs || stat.ctimeMs);
+        existing.missing = false;
+        existing.thumbError = null;
+        file = existing;
+      } else {
+        file = store.createFile({
+          path: rel,
+          name: fileName,
+          folder,
+          ext,
+          kind: kindFor(ext),
+          size: stat.size,
+          mtime: Math.floor(stat.mtimeMs),
+          ctime: Math.floor(stat.birthtimeMs || stat.ctimeMs),
+          hash,
+        });
+      }
+      return {
+        ok: true,
+        id: file.id,
+        path: rel,
+        name: fileName,
+        kind: kindFor(ext),
+        size: stat.size,
+        hash,
+      };
     });
+    revision++;
+    return jsonResponse(res, 201, result);
+  }
+
+  if (pathname === '/api/upload/init' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const folder = sanitizeFolder(body.folder || '');
+    folderAbsolute(folder);
+    const rawName = String(body.name || '').trim();
+    if (!rawName) throw new HttpError(400, 'A filename is required.');
+    const name = sanitizeFilename(rawName);
+    const size = Math.floor(Number(body.size));
+    if (!Number.isFinite(size) || size <= 0) throw new HttpError(400, 'The file is empty or its size is unknown.');
+    if (size > UPLOAD_MAX_BYTES) {
+      throw new HttpError(413, 'That file is too large to upload (the limit is 8 GiB).');
+    }
+    const active = [...uploads.values()].filter((u) => u.userId === req.user.id).length;
+    if (active >= 20) throw new HttpError(429, 'Too many uploads are already in progress. Finish or cancel one and try again.');
+
+    const uploadId = makeId('u_');
+    const tempPath = path.join(uploadsDir, `${uploadId}.part`);
+    await fsp.mkdir(uploadsDir, { recursive: true });
+    await fsp.writeFile(tempPath, '');
+    uploads.set(uploadId, {
+      id: uploadId,
+      userId: req.user.id,
+      folder,
+      name,
+      size,
+      tempPath,
+      received: 0,
+      busy: false,
+      createdAt: Date.now(),
+    });
+    console.log(`[upload] ${req.user.name} started "${name}" (${size.toLocaleString()} bytes) in ${folder ? `"${folder}"` : 'the gallery root'}`);
+    return jsonResponse(res, 201, {
+      uploadId,
+      name,
+      size,
+      chunkSize: UPLOAD_CHUNK_BYTES,
+    });
+  }
+
+  m = /^\/api\/upload\/(u_[a-f0-9]{16})\/complete$/.exec(pathname);
+  if (m && method === 'POST') {
+    const upload = uploadFor(req, m[1]);
+    if (!upload) throw new HttpError(404, 'Upload not found or already finished.');
+    if (upload.busy) throw new HttpError(409, 'An upload chunk is still being written. Try again.');
+    let stat;
+    try {
+      stat = await fsp.stat(upload.tempPath);
+    } catch {
+      uploads.delete(upload.id);
+      throw new HttpError(404, 'The uploaded data is no longer available. Start the upload again.');
+    }
+    if (stat.size !== upload.size) {
+      upload.received = stat.size;
+      return jsonResponse(res, 409, {
+        error: 'The upload is incomplete.',
+        received: stat.size,
+        size: upload.size,
+      });
+    }
+
+    const result = await withFinalizeLock(async () => {
+      let hash;
+      try {
+        hash = await hashFile(upload.tempPath);
+      } catch (err) {
+        throw new HttpError(500, `Could not verify the uploaded file: ${err.message}`);
+      }
+      const folderAbs = folderAbsolute(upload.folder);
+      await fsp.mkdir(folderAbs, { recursive: true });
+      const finalName = uniqueDestinationName(upload.folder, folderAbs, upload.name, null);
+      const target = path.join(folderAbs, finalName);
+      const rel = toPosix(path.relative(root, target));
+      const existingAtPath = store.getFileByPath(rel);
+      const duplicate = await findDuplicateByHash(hash, upload.size, existingAtPath?.id || null);
+      if (duplicate) {
+        await abortUpload(upload);
+        throw duplicateUploadError(duplicate);
+      }
+
+      await moveUploadedFile(upload.tempPath, target);
+      const targetStat = await fsp.stat(target);
+      const ext = extOf(finalName);
+      const kind = kindFor(ext);
+      const existing = store.getFileByPath(rel);
+      let file;
+      if (existing) {
+        existing.hash = hash;
+        existing.size = targetStat.size;
+        existing.mtime = Math.floor(targetStat.mtimeMs);
+        existing.ctime = Math.floor(targetStat.birthtimeMs || targetStat.ctimeMs);
+        existing.missing = false;
+        existing.thumbError = null;
+        file = existing;
+      } else {
+        file = store.createFile({
+          path: rel,
+          name: finalName,
+          folder: upload.folder,
+          ext,
+          kind,
+          size: targetStat.size,
+          mtime: Math.floor(targetStat.mtimeMs),
+          ctime: Math.floor(targetStat.birthtimeMs || targetStat.ctimeMs),
+          hash,
+        });
+      }
+      uploads.delete(upload.id);
+      return {
+        ok: true,
+        id: file.id,
+        path: rel,
+        name: finalName,
+        kind,
+        size: targetStat.size,
+        hash,
+      };
+    });
+
+    revision++;
+    console.log(`[upload] ${req.user.name} finished "${result.path}" (${result.size.toLocaleString()} bytes)`);
+    return jsonResponse(res, 201, result);
+  }
+
+  m = /^\/api\/upload\/(u_[a-f0-9]{16})$/.exec(pathname);
+  if (m) {
+    const upload = uploadFor(req, m[1]);
+    if (!upload) {
+      if (method === 'DELETE') return jsonResponse(res, 200, { aborted: false });
+      throw new HttpError(404, 'Upload not found or already finished.');
+    }
+    if (method === 'DELETE') {
+      await abortUpload(upload);
+      return jsonResponse(res, 200, { aborted: true });
+    }
+    if (method === 'PUT') {
+      if (upload.busy) throw new HttpError(409, 'Another chunk is still being written. Try again.');
+      const offset = Number(url.searchParams.get('offset'));
+      if (!Number.isFinite(offset) || offset < 0) throw new HttpError(400, 'Invalid upload offset.');
+      if (offset < upload.received) {
+        await drainRequest(req);
+        return jsonResponse(res, 200, { received: upload.received });
+      }
+      if (offset > upload.received) {
+        await drainRequest(req);
+        return jsonResponse(res, 409, {
+          error: 'The upload offset is ahead of the server.',
+          received: upload.received,
+        });
+      }
+      const length = Number(req.headers['content-length'] || 0);
+      if (length && length > UPLOAD_CHUNK_BYTES * 2) {
+        await drainRequest(req);
+        throw new HttpError(413, 'That upload chunk is too large.');
+      }
+      if (length && upload.received + length > upload.size) {
+        await drainRequest(req);
+        throw new HttpError(413, 'The upload is larger than the size reported at the start.');
+      }
+
+      const before = upload.received;
+      upload.busy = true;
+      try {
+        await pipeline(req, fs.createWriteStream(upload.tempPath, { flags: 'a' }));
+        const stat = await fsp.stat(upload.tempPath);
+        upload.received = stat.size;
+        if (upload.received > upload.size) {
+          await fsp.truncate(upload.tempPath, before).catch(() => {});
+          upload.received = before;
+          throw new HttpError(413, 'The upload is larger than the size reported at the start.');
+        }
+        return jsonResponse(res, 200, { received: upload.received });
+      } catch (err) {
+        await fsp.truncate(upload.tempPath, before).catch(() => {});
+        throw err;
+      } finally {
+        upload.busy = false;
+      }
+    }
   }
 
   if (pathname === '/api/backup' && method === 'GET') {
@@ -1020,7 +1518,7 @@ async function requestHandler(req, res) {
       console.log(`[slow] ${req.method} ${pathname} took ${Date.now() - started}ms`);
     }
   } catch (err) {
-    if (res.headersSent) {
+    if (res.headersSent || res.writableEnded || res.destroyed) {
       res.destroy();
       return;
     }
@@ -1114,6 +1612,10 @@ function listen(port, attempts = 0) {
   return new Promise((resolve, reject) => {
     server = http.createServer(requestHandler);
     server.keepAliveTimeout = 30_000;
+    // Uploads can legitimately take a long time. The default 5-minute request
+    // timeout aborts large uploads, which browsers report as "Failed to fetch".
+    server.requestTimeout = 0;
+    server.timeout = 0;
     server.once('error', async (err) => {
       if (err.code === 'EADDRINUSE') {
         const alreadyRunning = await isGalleryServer(port);
@@ -1159,6 +1661,9 @@ async function main() {
   await store.flush();
   await maybeDailyBackup();
   await thumbs.init();
+  await fsp.mkdir(uploadsDir, { recursive: true });
+  await cleanupUploads({ all: true });
+  setInterval(() => { cleanupUploads().catch(() => {}); }, 60 * 60 * 1000).unref();
 
   const preferred = Number(process.env.PORT || 4173);
   const port = await listen(Number.isFinite(preferred) ? preferred : 4173);
@@ -1189,7 +1694,7 @@ async function main() {
 
   startWatcher();
   scanner.scan('startup').then((status) => {
-    console.log(`[scan] ${status.indexed} files indexed (${status.added} new, ${status.moved} moved) in ${status.durationMs}ms`);
+    console.log(`[scan] ${status.indexed} files indexed (${status.added} new, ${status.moved} moved, ${status.hashed} hashed) in ${status.durationMs}ms`);
   }).catch((err) => console.error('[scan] initial scan failed:', err.message));
 
   if (process.env.OPEN_BROWSER === '1' || process.argv.includes('--open')) {

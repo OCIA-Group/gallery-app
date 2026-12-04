@@ -2,6 +2,7 @@
 
 const ICONS = {
   aperture: '<circle cx="12" cy="12" r="10"/><path d="m14.31 8 5.74 9.94"/><path d="M9.69 8h11.48"/><path d="M7.38 12l5.74-9.94"/><path d="M9.69 16 3.95 6.06"/><path d="M14.31 16H2.83"/><path d="m16.62 12-5.74 9.94"/>',
+  home: '<path d="m3 10.5 9-7.5 9 7.5"/><path d="M5.5 9.5V21h13V9.5"/><path d="M9.5 21v-6h5v6"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.4-3.4"/>',
@@ -13,6 +14,7 @@ const ICONS = {
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   folderOpen: '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2A2 2 0 0 0 11.93 6H18a2 2 0 0 1 2 2v2"/>',
+  moveFolder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M9 13h7m0 0-3-3m3 3-3 3"/>',
   chevronRight: '<path d="m9 6 6 6-6 6"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   chevronUp: '<path d="m6 15 6-6 6 6"/>',
@@ -69,6 +71,24 @@ export function icon(name, cls = '') {
 
 export function kindMeta(kind) {
   return KINDS[kind] || KINDS.other;
+}
+
+export function compareTagsByRecent(a, b) {
+  return (b.lastUsedAt || 0) - (a.lastUsedAt || 0)
+    || (b.count || 0) - (a.count || 0)
+    || a.name.localeCompare(b.name);
+}
+
+export function sortTagsByRecent(tags, query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  return [...tags].sort((a, b) => {
+    if (q) {
+      const aStarts = a.name.toLowerCase().startsWith(q);
+      const bStarts = b.name.toLowerCase().startsWith(q);
+      if (aStarts !== bStarts) return aStarts ? -1 : 1;
+    }
+    return compareTagsByRecent(a, b);
+  });
 }
 
 export function esc(value) {
@@ -320,15 +340,7 @@ export function createTagEditor(options = {}) {
     const q = query.trim().toLowerCase();
     let matches = all.filter((t) => !selected.has(t.id));
     if (q) matches = matches.filter((t) => t.name.toLowerCase().includes(q));
-    matches.sort((a, b) => {
-      if (q) {
-        const as = a.name.toLowerCase().startsWith(q);
-        const bs = b.name.toLowerCase().startsWith(q);
-        if (as !== bs) return as ? -1 : 1;
-      }
-      return (b.count || 0) - (a.count || 0) || a.name.localeCompare(b.name);
-    });
-    matches = matches.slice(0, maxSuggestions);
+    matches = sortTagsByRecent(matches, q).slice(0, maxSuggestions);
     const exact = q ? all.find((t) => t.name.trim().toLowerCase() === q) : null;
     choices = matches.map((tag) => ({ type: 'tag', tag }));
     if (allowCreate && q && !exact) choices.push({ type: 'create', name: query.trim() });

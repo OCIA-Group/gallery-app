@@ -13,6 +13,13 @@
     "node": ">=18.17"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "pdfjs-dist": "3.11.174",
     "sharp": "^0.33.5"
+  },
+  "overrides": {
+    "pdfjs-dist": {
+      "canvas": "npm:@napi-rs/canvas@1.2.1"
+    }
   }
 }

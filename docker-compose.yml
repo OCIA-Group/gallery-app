@@ -11,7 +11,7 @@ services:
     ports:
       # Loopback-only by default. Change to "4173:4173" for direct LAN access,
       # or keep this and put Caddy/Nginx on the host in front of it.
-      - "4173:4173"
+      - "127.0.0.1:4173:4173"
     environment:
       # Inside the container the app must listen beyond loopback for the
       # published port to work.
@@ -30,7 +30,7 @@ services:
       TZ: "${TZ:-UTC}"
     volumes:
       # ./data contains app/ (metadata) and library/ (your files).
-      - /mnt/user/dnd:/data
+      - ../data:/data
     security_opt:
       - no-new-privileges:true
     logging:

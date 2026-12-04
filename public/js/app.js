@@ -1,13 +1,14 @@
 import { api } from './api.js';
 import {
   icon, esc, plural, formatBytes, formatDate, formatRelative, kindMeta,
-  toast, confirmDialog, createTagEditor, debounce,
+  toast, confirmDialog, createTagEditor, debounce, sortTagsByRecent,
 } from './ui.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const VIEW_META = {
+  home: { title: 'Home' },
   all: { title: 'All files' },
   untagged: { title: 'Untagged' },
   favorites: { title: 'Favorites' },
@@ -18,7 +19,8 @@ const VIEW_META = {
 const SORTS = new Set(['modified-desc', 'modified-asc', 'added-desc', 'name-asc', 'name-desc', 'size-desc', 'rating-desc', 'random']);
 const TEXT_PREVIEW_EXTS = new Set(['txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'json', 'yml', 'yaml', 'xml']);
 const TAG_COLORS = ['#6c63d8', '#d9644a', '#2f9e78', '#c2872c', '#3983c9', '#b3539f', '#6f8f3a', '#a55b34', '#3f9aa8', '#8b5ec7', '#c94f72', '#57708f'];
-const LS = { layout: 'dmg.layout', sort: 'dmg.sort', theme: 'dmg.theme' };
+const LS = { layout: 'dmg.layout', sort: 'dmg.sort', theme: 'dmg.theme', columns: 'dmg.columns' };
+const DEFAULT_COLUMNS = 5;
 
 const state = {
   tags: [],
@@ -28,7 +30,7 @@ const state = {
   rootFiles: 0,
   meta: null,
   me: null,
-  filters: { view: 'all', q: '', tags: [], tagMode: 'any', kind: '', folder: '' },
+  filters: { view: 'home', q: '', tags: [], tagMode: 'any', kind: '', folder: '' },
   sort: SORTS.has(localStorage.getItem(LS.sort)) ? localStorage.getItem(LS.sort) : 'modified-desc',
   seed: Math.random().toString(36).slice(2, 10),
   files: [],
@@ -44,6 +46,7 @@ const state = {
   anchorId: null,
   collapsedFolders: new Set(),
   layout: localStorage.getItem(LS.layout) === 'list' ? 'list' : 'grid',
+  columns: Math.max(3, Math.min(8, Number(localStorage.getItem(LS.columns)) || DEFAULT_COLUMNS)),
   theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
   scanStatus: null,
   watching: false,
@@ -77,6 +80,9 @@ const dom = {
   searchInput: $('#searchInput'),
   searchClear: $('#searchClear'),
   sortSelect: $('#sortSelect'),
+  columnsWrap: $('#columnsWrap'),
+  columnsSelect: $('#columnsSelect'),
+  folderTiles: $('#folderTiles'),
   gridBtn: $('#gridBtn'),
   listBtn: $('#listBtn'),
   themeBtn: $('#themeBtn'),
@@ -106,6 +112,8 @@ function init() {
   applyTheme(state.theme);
   setLayout(state.layout);
   dom.sortSelect.value = state.sort;
+  dom.columnsSelect.value = String(state.columns);
+  applyGalleryColumns();
   showSkeletons();
   setupListObserver();
   boot();
@@ -376,19 +384,19 @@ function cardHTML(file) {
   const selected = state.selection.has(file.id);
   const meta = kindMeta(file.kind);
   const isImage = file.kind === 'image';
-  const showImage = isImage && !file.thumbError && !file.missing;
+  const showThumb = (isImage || file.kind === 'pdf') && !file.thumbError && !file.missing;
   const extLabel = file.ext ? file.ext.toUpperCase().slice(0, 5) : 'FILE';
   const fallbackIcon = file.missing ? 'alert' : (isImage ? 'image' : meta.icon);
   const favTitle = file.favorite ? 'Remove from favorites' : 'Add to favorites';
   const cardTitle = `${file.name}\n${file.path}`;
   return `
     <article class="card${selected ? ' selected' : ''}${file.missing ? ' missing' : ''}" data-id="${file.id}" tabindex="0" aria-label="${esc(file.name)}" title="${esc(cardTitle)}">
-      <div class="card-media kind-${file.kind}${showImage ? ' loading' : ''}${file.missing ? ' is-missing' : ''}">
+      <div class="card-media kind-${file.kind}${showThumb ? ' loading' : ''}${file.missing ? ' is-missing' : ''}">
         <div class="media-fallback" aria-hidden="true">
           <span class="fallback-icon">${icon(fallbackIcon)}</span>
           <span class="fallback-ext">${esc(extLabel)}</span>
         </div>
-        ${showImage ? `<img data-thumb src="${api.thumbUrl(file)}" alt="${esc(file.name)}" loading="lazy" decoding="async" draggable="false">` : ''}
+        ${showThumb ? `<img data-thumb src="${api.thumbUrl(file)}" alt="${esc(file.name)}" loading="lazy" decoding="async" draggable="false">` : ''}
         <button class="overlay-btn select-toggle${selected ? ' checked' : ''}" type="button" data-action="select" aria-label="Select file" aria-pressed="${selected}">${selected ? icon('check') : ''}</button>
         <button class="overlay-btn fav-toggle${file.favorite ? ' is-fav' : ''}" type="button" data-action="fav" aria-label="${favTitle}" title="${favTitle}">${icon('star')}</button>
       </div>
@@ -481,6 +489,14 @@ function renderEmpty() {
   const filters = state.filters;
   const counts = state.counts || { all: 0, untagged: 0, favorites: 0, recent: 0, missing: 0 };
   const hasFilter = Boolean(filters.q || filters.tags.length || filters.kind || filters.folder !== '');
+
+  if (!state.fatal && state.total === 0 && filters.view === 'home'
+    && !hasFilter && state.folderTree.length > 0) {
+    dom.emptyState.hidden = true;
+    dom.gallery.hidden = false;
+    return;
+  }
+
   let html = '';
   let show = false;
 
@@ -597,8 +613,9 @@ function renderSidebar() {
   const byKind = counts.byKind || {};
   const filters = state.filters;
 
+  const baseNoFilters = !filters.q && !filters.kind && filters.folder === '' && !filters.tags.length;
   const viewActive = (view) => filters.view === view
-    && (view !== 'all' || (!filters.kind && filters.folder === '' && !filters.tags.length));
+    && (view !== 'all' && view !== 'home' || baseNoFilters);
 
   const nav = (action, value, iconName, label, count, active, warn = false, extraClass = '') => `
     <button class="nav-item${active ? ' active' : ''}${warn ? ' warn' : ''}${extraClass ? ` ${extraClass}` : ''}" type="button" data-side-action="${action}" data-value="${esc(value)}">
@@ -608,6 +625,7 @@ function renderSidebar() {
     </button>`;
 
   const library = [
+    nav('view', 'home', 'home', 'Home', undefined, viewActive('home')),
     nav('view', 'all', 'grid', 'All files', counts.all, viewActive('all')),
     nav('view', 'untagged', 'tag', 'Untagged', counts.untagged, filters.view === 'untagged', true),
     nav('view', 'favorites', 'star', 'Favorites', counts.favorites, filters.view === 'favorites'),
@@ -672,15 +690,105 @@ function folderNodeHTML(node, filters) {
   const active = filters.folder === node.path;
   const kids = node.children || [];
   const hasKids = kids.length > 0;
-  const canDelete = Boolean(state.me?.isAdmin);
+  const actionsHint = state.me?.isAdmin
+    ? `${node.name} — right-click or long-press for actions`
+    : node.name;
   return `
     <div class="folder-row${active ? ' active' : ''}">
       <button class="folder-toggle${collapsed ? '' : ' open'}${hasKids ? '' : ' empty'}" type="button" data-side-action="toggle-folder" data-value="${esc(node.path)}" aria-label="${collapsed ? 'Expand' : 'Collapse'} folder" ${hasKids ? '' : 'tabindex="-1"'}>${icon('chevronRight')}</button>
-      <button class="folder-name" type="button" data-side-action="folder" data-value="${esc(node.path)}">${icon(active ? 'folderOpen' : 'folder')}<span>${esc(node.name)}</span></button>
+      <button class="folder-name" type="button" data-side-action="folder" data-value="${esc(node.path)}" title="${esc(actionsHint)}">${icon(active ? 'folderOpen' : 'folder')}<span>${esc(node.name)}</span></button>
       <span class="folder-count">${node.total}</span>
-      ${canDelete ? `<button class="folder-delete" type="button" data-side-action="delete-folder" data-value="${esc(node.path)}" aria-label="Delete folder ${esc(node.name)}" title="Delete folder">${icon('trash')}</button>` : ''}
     </div>
     ${hasKids && !collapsed ? `<div class="folder-children">${kids.map((kid) => folderNodeHTML(kid, filters)).join('')}</div>` : ''}`;
+}
+
+let activeFolderMenu = null;
+
+function closeFolderMenu({ restoreFocus = false } = {}) {
+  if (!activeFolderMenu) return;
+  const menu = activeFolderMenu;
+  activeFolderMenu = null;
+  menu.el.remove();
+  document.removeEventListener('pointerdown', menu.onOutside, true);
+  document.removeEventListener('keydown', menu.onKey, true);
+  window.removeEventListener('resize', menu.onDismiss);
+  window.removeEventListener('scroll', menu.onDismiss, true);
+  if (restoreFocus) {
+    try { menu.anchor?.focus({ preventScroll: true }); } catch { /* ignore */ }
+  }
+}
+
+function openFolderMenu(x, y, folderPath, anchor) {
+  if (!state.me?.isAdmin || !folderPath || folderPath === '.') return;
+  closeFolderMenu();
+  const folderName = folderPath.split('/').pop();
+  const el = document.createElement('div');
+  el.className = 'context-menu';
+  el.setAttribute('role', 'menu');
+  el.setAttribute('aria-label', `Actions for ${folderName}`);
+  el.innerHTML = `
+    <button class="context-menu-item" type="button" role="menuitem" data-folder-menu-action="open">${icon('folderOpen')}Open folder</button>
+    <div class="context-menu-sep" role="separator"></div>
+    <button class="context-menu-item" type="button" role="menuitem" data-folder-menu-action="move">${icon('moveFolder')}Move folder…</button>
+    <button class="context-menu-item danger" type="button" role="menuitem" data-folder-menu-action="delete">${icon('trash')}Delete folder…</button>`;
+  document.body.appendChild(el);
+
+  const rect = el.getBoundingClientRect();
+  const pad = 8;
+  let left = Number(x) || 0;
+  let top = Number(y) || 0;
+  if (!left && !top && anchor) {
+    const box = anchor.getBoundingClientRect();
+    left = box.left + 10;
+    top = box.bottom + 4;
+  }
+  left = Math.max(pad, Math.min(left, window.innerWidth - rect.width - pad));
+  top = Math.max(pad, Math.min(top, window.innerHeight - rect.height - pad));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+
+  const items = [...el.querySelectorAll('[role="menuitem"]')];
+  const focusItem = (index) => items[(index + items.length) % items.length]?.focus({ preventScroll: true });
+  const onOutside = (e) => {
+    if (!el.contains(e.target)) closeFolderMenu();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFolderMenu({ restoreFocus: true });
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeFolderMenu();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement);
+    if (e.key === 'Home') focusItem(0);
+    else if (e.key === 'End') focusItem(items.length - 1);
+    else if (e.key === 'ArrowDown') focusItem(current + 1);
+    else focusItem(current - 1);
+  };
+  const onDismiss = () => closeFolderMenu();
+  el.addEventListener('click', (e) => {
+    const item = e.target.closest('[data-folder-menu-action]');
+    if (!item) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const action = item.dataset.folderMenuAction;
+    closeFolderMenu();
+    if (action === 'open') selectFolder(folderPath);
+    else if (action === 'move') openMoveFolderDialog(folderPath);
+    else if (action === 'delete') openDeleteFolderDialog(folderPath);
+  });
+  document.addEventListener('pointerdown', onOutside, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('resize', onDismiss);
+  window.addEventListener('scroll', onDismiss, true);
+  activeFolderMenu = { el, onOutside, onKey, onDismiss, anchor };
+  items[0]?.focus({ preventScroll: true });
 }
 
 function renderViewHead() {
@@ -707,7 +815,14 @@ function renderViewHead() {
     title = kindMeta(filters.kind).plural;
   }
 
-  const parts = [`${state.total.toLocaleString()} ${plural(state.total, 'file')}`];
+  const baseHome = filters.view === 'home'
+    && !filters.q && !filters.tags.length && !filters.kind && filters.folder === '';
+  const parts = baseHome
+    ? [
+      `${state.folderTree.length.toLocaleString()} ${plural(state.folderTree.length, 'folder')}`,
+      `${state.total.toLocaleString()} ${plural(state.total, 'file')} at root`,
+    ]
+    : [`${state.total.toLocaleString()} ${plural(state.total, 'file')}`];
   if (filters.q) parts.push(`matching “${filters.q}”`);
   if (filters.folder !== '' && title !== (filters.folder === '.' ? 'Root files' : filters.folder.split('/').pop())) {
     parts.push(`in ${filters.folder === '.' ? 'root' : filters.folder}`);
@@ -735,6 +850,31 @@ function renderViewHead() {
     actions += `<button class="btn" type="button" data-view-action="settings">${icon('settings')}Missing file settings</button>`;
   }
   dom.viewActions.innerHTML = actions;
+  renderFolderTiles();
+}
+
+function renderFolderTiles() {
+  const filters = state.filters;
+  const show = filters.view === 'home'
+    && !filters.q && !filters.tags.length && !filters.kind && filters.folder === ''
+    && state.folderTree.length > 0;
+  if (!show) {
+    dom.folderTiles.hidden = true;
+    dom.folderTiles.innerHTML = '';
+    return;
+  }
+  const folders = state.folderTree;
+  dom.folderTiles.hidden = false;
+  dom.folderTiles.innerHTML = `
+    <div class="home-section-label">${icon('folder')}Folders <span>${folders.length}</span></div>
+    <div class="folder-tile-grid">
+      ${folders.map((node) => `
+        <button class="folder-tile" type="button" data-folder-tile="${esc(node.path)}">
+          <span class="folder-tile-icon">${icon('folder')}</span>
+          <span class="folder-tile-name">${esc(node.name)}</span>
+          <span class="folder-tile-meta">${node.total.toLocaleString()} ${plural(node.total, 'file')}${node.children.length ? ` · ${node.children.length} ${plural(node.children.length, 'folder')}` : ''}</span>
+        </button>`).join('')}
+    </div>`;
 }
 
 function renderFilterBar() {
@@ -807,7 +947,12 @@ function applySearch() {
   const q = dom.searchInput.value.trim();
   dom.searchClear.hidden = !dom.searchInput.value;
   if (q === state.filters.q) return;
-  changeFilters({ q }, { scroll: true, sidebar: false });
+  // Searching from Home should search the whole library.
+  if (q && state.filters.view === 'home') {
+    changeFilters({ view: 'all', q }, { scroll: true });
+  } else {
+    changeFilters({ q }, { scroll: true, sidebar: false });
+  }
 }
 
 const searchDebounced = debounce(applySearch, 240);
@@ -863,7 +1008,7 @@ function toggleTag(tagId) {
 }
 
 function clearAllFilters() {
-  state.filters = { view: 'all', q: '', tags: [], tagMode: state.filters.tagMode, kind: '', folder: '' };
+  state.filters = { view: 'home', q: '', tags: [], tagMode: state.filters.tagMode, kind: '', folder: '' };
   syncSearchInput();
   state.selection.clear();
   state.anchorId = null;
@@ -893,6 +1038,7 @@ function renderSelectionBar() {
     <button class="btn btn-sm" type="button" data-selection-action="move">${icon('folderOpen')}<span class="btn-label">Move</span></button>
     <button class="btn btn-sm" type="button" data-selection-action="fav">${icon('star')}<span class="btn-label">Favorite</span></button>
     <button class="btn btn-sm" type="button" data-selection-action="unfav">${icon('star')}<span class="btn-label">Unfavorite</span></button>
+    ${state.me?.isAdmin ? `<button class="btn btn-sm btn-danger" type="button" data-selection-action="delete">${icon('trash')}<span class="btn-label">Delete</span></button>` : ''}
     <span class="divider"></span>
     <button class="btn btn-sm" type="button" data-selection-action="all" title="Select every file matching the current filters">${allSelected ? 'All selected' : 'Select all'}</button>
     <button class="icon-btn selection-close" type="button" data-selection-action="clear" aria-label="Clear selection" title="Clear selection">${icon('close')}</button>`;
@@ -951,6 +1097,57 @@ async function setFavorite(file, value) {
   } catch (err) {
     file.favorite = previous;
     updateFileEverywhere(file);
+    toast(err.message, { type: 'error' });
+  }
+}
+
+async function deleteFilesWithConfirmation(ids) {
+  if (!state.me?.isAdmin) {
+    toast('Only administrators can delete files.', { type: 'warn' });
+    return;
+  }
+  const unique = [...new Set((ids || []).filter(Boolean))];
+  if (!unique.length) return;
+  const known = new Map();
+  for (const file of state.files) if (unique.includes(file.id)) known.set(file.id, file);
+  if (state.lightbox) known.set(state.lightbox.file.id, state.lightbox.file);
+  const single = unique.length === 1 ? known.get(unique[0]) : null;
+  const label = single ? `“${esc(single.name)}”` : `${unique.length.toLocaleString()} files`;
+  const ok = await confirmDialog({
+    title: single ? 'Delete this file permanently?' : `Delete ${unique.length.toLocaleString()} files permanently?`,
+    message: `This removes ${label} from the library <strong>and deletes the original file from disk</strong>. This cannot be undone.`,
+    confirmLabel: single ? 'Delete file' : 'Delete files',
+    danger: true,
+  });
+  if (!ok) return;
+
+  try {
+    const result = await api.deleteFiles(unique);
+    const deletedIds = new Set((result.files || []).map((file) => file.id));
+    if (!deletedIds.size) throw new Error(result.errors?.[0]?.error || 'No files were deleted.');
+
+    state.files = state.files.filter((file) => !deletedIds.has(file.id));
+    for (const id of deletedIds) state.selection.delete(id);
+    if (state.anchorId && deletedIds.has(state.anchorId)) state.anchorId = null;
+    if (state.lightbox && deletedIds.has(state.lightbox.file.id)) {
+      if (state.lightbox.editor) state.lightbox.editor.destroy();
+      if (state.lightbox.descTimer) clearTimeout(state.lightbox.descTimer);
+      const overlay = $('.lightbox');
+      if (overlay) overlay.remove();
+      state.lightbox = null;
+      state.pendingRefresh = false;
+    }
+
+    renderSelectionBar();
+    await refreshState();
+    await reloadPreservingScroll();
+    const failed = result.errors?.length || 0;
+    if (failed) {
+      toast(`Deleted ${deletedIds.size.toLocaleString()} ${plural(deletedIds.size, 'file')}. ${failed} could not be deleted: ${result.errors[0].error}`, { type: 'warn', timeout: 5200 });
+    } else {
+      toast(`Deleted ${deletedIds.size.toLocaleString()} ${plural(deletedIds.size, 'file')}.`, { type: 'success' });
+    }
+  } catch (err) {
     toast(err.message, { type: 'error' });
   }
 }
@@ -1123,6 +1320,7 @@ function renderLightbox() {
     else if (name === 'next') lightboxGo(1);
     else if (name === 'fav') setFavorite(file, !file.favorite);
     else if (name === 'move') openMoveDialog([file.id], { fromLightbox: true });
+    else if (name === 'delete') deleteFilesWithConfirmation([file.id]);
     else if (name === 'zoom-reset') {
       const img = $('#lbImage', overlay);
       if (img) {
@@ -1201,6 +1399,7 @@ function lightboxHTML(file, index) {
             <a class="btn" href="${api.contentUrl(file)}" target="_blank" rel="noopener">${icon('external')}Open original</a>
             <a class="btn" href="${api.downloadUrl(file)}" download>${icon('download')}Download</a>
             <button class="btn" type="button" data-lb-action="move">${icon('folderOpen')}Move to folder</button>
+            ${state.me?.isAdmin ? `<button class="btn btn-danger" type="button" data-lb-action="delete">${icon('trash')}Delete file</button>` : ''}
           </div>
         </section>
         <div style="padding:12px 21px 22px;color:var(--ink-3);font-size:10.5px;text-align:center">${index + 1} of ${total} · ${esc(meta.label)}</div>
@@ -1644,12 +1843,11 @@ function renderTriageSuggestions() {
   const target = $('#triageSuggestions');
   if (!target || !state.triage?.draft) return;
   const selected = new Set(state.triage.draft.tagIds);
-  const suggestions = [...state.tags]
-    .filter((tag) => !selected.has(tag.id) && tag.count > 0)
-    .sort((a, b) => (b.count || 0) - (a.count || 0))
-    .slice(0, 10);
+  const suggestions = sortTagsByRecent(
+    [...state.tags].filter((tag) => !selected.has(tag.id) && tag.count > 0),
+  ).slice(0, 10);
   target.innerHTML = suggestions.length
-    ? `${state.triage.draft.tagIds.length === 0 ? '<div class="suggest-label">Frequent tags</div>' : '<div class="suggest-label">Add another</div>'}
+    ? `${state.triage.draft.tagIds.length === 0 ? '<div class="suggest-label">Recent tags</div>' : '<div class="suggest-label">Add another</div>'}
        <div class="suggestions-row">${suggestions.map((tag) => `<button class="suggest-chip" type="button" data-triage-tag="${tag.id}" style="--tag:${tag.color}"><span class="tag-dot"></span>${esc(tag.name)}<span style="color:var(--ink-3)">${tag.count}</span></button>`).join('')}</div>`
     : '';
 }
@@ -1834,12 +2032,11 @@ function openBulkTag() {
   const renderSuggestions = () => {
     const target = $('#bulkSuggestions');
     if (!target) return;
-    const suggestions = [...state.tags]
-      .filter((tag) => !localTagIds.has(tag.id) && tag.count > 0)
-      .sort((a, b) => (b.count || 0) - (a.count || 0))
-      .slice(0, 10);
+    const suggestions = sortTagsByRecent(
+      [...state.tags].filter((tag) => !localTagIds.has(tag.id) && tag.count > 0),
+    ).slice(0, 10);
     target.innerHTML = suggestions.length
-      ? `<div class="suggest-label">Frequent tags</div><div class="suggestions-row">${suggestions.map((tag) => `<button class="suggest-chip" type="button" data-bulk-tag="${tag.id}" style="--tag:${tag.color}"><span class="tag-dot"></span>${esc(tag.name)}<span style="color:var(--ink-3)">${tag.count}</span></button>`).join('')}</div>`
+      ? `<div class="suggest-label">Recent tags</div><div class="suggestions-row">${suggestions.map((tag) => `<button class="suggest-chip" type="button" data-bulk-tag="${tag.id}" style="--tag:${tag.color}"><span class="tag-dot"></span>${esc(tag.name)}<span style="color:var(--ink-3)">${tag.count}</span></button>`).join('')}</div>`
       : '';
   };
 
@@ -1967,6 +2164,89 @@ function openNewFolderDialog() {
     }
   });
   setTimeout(() => nameInput.focus(), 60);
+}
+
+function openMoveFolderDialog(folderPath) {
+  if (!state.me?.isAdmin) {
+    toast('Administrator access is required.', { type: 'error' });
+    return;
+  }
+  const sourceName = folderPath.split('/').pop();
+  const currentParent = folderPath.includes('/')
+    ? folderPath.slice(0, folderPath.lastIndexOf('/'))
+    : '';
+  const destinations = [
+    { path: '', name: 'Gallery root', depth: 0 },
+    ...flattenFolders(),
+  ].filter((folder) => folder.path !== folderPath
+    && !folder.path.startsWith(`${folderPath}/`)
+    && folder.path !== currentParent);
+
+  if (!destinations.length) {
+    toast('There is nowhere to move this folder. Create another folder first.', { type: 'warn' });
+    return;
+  }
+
+  const preferred = destinations.find((folder) => folder.path === '') || destinations[0];
+  openModal({
+    title: 'Move folder',
+    subtitle: folderPath,
+    body: `
+      <div class="field">
+        <label class="field-label" for="moveFolderParent">Move inside</label>
+        <select class="text-input" id="moveFolderParent">
+          ${destinations.map((folder) => `<option value="${esc(folder.path)}"${folder.path === preferred.path ? ' selected' : ''}>${'&nbsp;&nbsp;'.repeat(folder.depth)}${esc(folder.name)}</option>`).join('')}
+        </select>
+        <div class="field-hint">The folder and everything inside it will move. Tags, descriptions, ratings, favorites and file hashes stay attached.</div>
+      </div>
+      <div class="move-destination" id="moveFolderDestination"></div>`,
+    footer: `
+      <button class="btn" type="button" data-modal-close>Cancel</button>
+      <button class="btn btn-primary" type="button" id="moveFolderBtn">${icon('moveFolder')}Move folder</button>`,
+  });
+
+  const select = $('#moveFolderParent');
+  const destination = $('#moveFolderDestination');
+  const moveBtn = $('#moveFolderBtn');
+  const renderDestination = () => {
+    const parent = select.value;
+    destination.textContent = `New path: ${parent ? `${parent}/${sourceName}` : sourceName}`;
+  };
+  renderDestination();
+  select.addEventListener('change', renderDestination);
+
+  const move = async () => {
+    if (moveBtn.disabled) return;
+    const targetParent = select.value;
+    moveBtn.disabled = true;
+    moveBtn.innerHTML = '<span class="spinner"></span>Moving…';
+    try {
+      const result = await api.moveFolder(folderPath, targetParent);
+      closeModal();
+      const parts = result.folder.split('/');
+      let acc = '';
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        state.collapsedFolders.delete(acc);
+      }
+      const current = state.filters.folder;
+      const affected = current === folderPath || current.startsWith(`${folderPath}/`);
+      await refreshState();
+      if (affected) {
+        const suffix = current.slice(folderPath.length);
+        changeFilters({ view: 'all', folder: `${result.folder}${suffix}` }, { scroll: true });
+      } else {
+        await reloadPreservingScroll();
+      }
+      const where = targetParent ? `“${targetParent}”` : 'the gallery root';
+      toast(`Moved “${sourceName}” to ${where}.`, { type: 'success' });
+    } catch (err) {
+      toast(err.message, { type: 'error' });
+      moveBtn.disabled = false;
+      moveBtn.innerHTML = `${icon('moveFolder')}Move folder`;
+    }
+  };
+  moveBtn.addEventListener('click', move);
 }
 
 function openDeleteFolderDialog(folderPath) {
@@ -2824,12 +3104,21 @@ async function uploadFiles(fileList) {
   const progress = toast(`Uploading 1 of ${files.length}…`, { type: 'progress', timeout: 0 });
   let uploaded = 0;
   for (let i = 0; i < files.length; i++) {
-    progress.update(`Uploading ${i + 1} of ${files.length} · ${files[i].name}`);
+    const file = files[i];
+    let lastPct = -1;
+    progress.update(`Uploading ${i + 1} of ${files.length} · ${file.name}`);
     try {
-      await api.upload(files[i], folder);
+      await api.upload(file, folder, {
+        onProgress: (done, total) => {
+          const pct = total ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+          if (pct === lastPct) return;
+          lastPct = pct;
+          progress.update(`Uploading ${i + 1} of ${files.length} · ${file.name} · ${pct}%`);
+        },
+      });
       uploaded++;
     } catch (err) {
-      toast(`Couldn’t upload “${files[i].name}”: ${err.message}`, { type: 'error' });
+      toast(`Couldn’t upload “${file.name}”: ${err.message}`, { type: 'error' });
     }
   }
   progress.close();
@@ -2895,6 +3184,12 @@ function bindEvents() {
     loadFiles({ reset: true, limit: 60, scroll: true });
   });
 
+  dom.columnsSelect.addEventListener('change', () => {
+    state.columns = Math.max(3, Math.min(8, Number(dom.columnsSelect.value) || DEFAULT_COLUMNS));
+    localStorage.setItem(LS.columns, String(state.columns));
+    applyGalleryColumns();
+  });
+
   dom.gridBtn.addEventListener('click', () => setLayout('grid'));
   dom.listBtn.addEventListener('click', () => setLayout('list'));
   dom.themeBtn.addEventListener('click', toggleTheme);
@@ -2916,6 +3211,11 @@ function bindEvents() {
   dom.settingsBtn.addEventListener('click', openSettings);
   dom.accountBtn.addEventListener('click', openAccountModal);
 
+  dom.folderTiles.addEventListener('click', (e) => {
+    const tile = e.target.closest('[data-folder-tile]');
+    if (tile) selectFolder(tile.dataset.folderTile);
+  });
+
   dom.sidebarBody.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-side-action]');
     if (!btn) return;
@@ -2933,10 +3233,72 @@ function bindEvents() {
       openTagManager();
     } else if (action === 'new-folder') {
       openNewFolderDialog();
-    } else if (action === 'delete-folder') {
-      openDeleteFolderDialog(value);
     }
   });
+
+  const folderActionTarget = (target) => {
+    const row = target.closest('.folder-row');
+    if (!row) return null;
+    const anchor = row.querySelector('.folder-name');
+    const path = anchor?.dataset.value;
+    if (!path || path === '.') return null;
+    return { row, anchor, path };
+  };
+
+  dom.sidebarBody.addEventListener('contextmenu', (e) => {
+    if (!state.me?.isAdmin) return;
+    const target = folderActionTarget(e.target);
+    if (!target) return;
+    e.preventDefault();
+    cancelFolderPress();
+    openFolderMenu(e.clientX, e.clientY, target.path, target.anchor);
+  });
+
+  let pressTimer = 0;
+  let pressPoint = null;
+  let pressTarget = null;
+  let suppressClickUntil = 0;
+  function cancelFolderPress() {
+    if (pressTimer) {
+      clearTimeout(pressTimer);
+      pressTimer = 0;
+    }
+    pressPoint = null;
+    pressTarget = null;
+  }
+
+  dom.sidebarBody.addEventListener('pointerdown', (e) => {
+    if (!state.me?.isAdmin || e.pointerType === 'mouse' || e.button !== 0) return;
+    const target = folderActionTarget(e.target);
+    if (!target) return;
+    cancelFolderPress();
+    pressPoint = { x: e.clientX, y: e.clientY };
+    pressTarget = target;
+    pressTimer = setTimeout(() => {
+      pressTimer = 0;
+      if (!pressPoint || !pressTarget) return;
+      suppressClickUntil = Date.now() + 800;
+      openFolderMenu(pressPoint.x, pressPoint.y, pressTarget.path, pressTarget.anchor);
+      pressPoint = null;
+      pressTarget = null;
+    }, 550);
+  });
+  dom.sidebarBody.addEventListener('pointermove', (e) => {
+    if (!pressPoint || !pressTimer) return;
+    if (Math.abs(e.clientX - pressPoint.x) > 10 || Math.abs(e.clientY - pressPoint.y) > 10) {
+      cancelFolderPress();
+    }
+  });
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
+    dom.sidebarBody.addEventListener(type, cancelFolderPress);
+  }
+  dom.sidebarBody.addEventListener('click', (e) => {
+    if (Date.now() < suppressClickUntil && e.target.closest('.folder-row')) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressClickUntil = 0;
+    }
+  }, true);
 
   dom.viewActions.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-view-action]');
@@ -3037,6 +3399,8 @@ function bindEvents() {
       openBulkTag();
     } else if (action === 'move') {
       openMoveDialog([...state.selection]);
+    } else if (action === 'delete') {
+      deleteFilesWithConfirmation([...state.selection]);
     } else if (action === 'fav' || action === 'unfav') {
       const ids = [...state.selection];
       const value = action === 'fav';
@@ -3060,6 +3424,7 @@ function bindEvents() {
   document.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('resize', () => {
     if (window.innerWidth > 1100) closeMobileSidebar();
+    applyGalleryColumns();
   });
 
   bindDragAndDrop();
@@ -3199,7 +3564,17 @@ function setLayout(layout) {
   localStorage.setItem(LS.layout, state.layout);
   dom.gridBtn.classList.toggle('active', state.layout === 'grid');
   dom.listBtn.classList.toggle('active', state.layout === 'list');
+  dom.columnsWrap.hidden = state.layout !== 'grid';
   dom.gallery.className = `gallery ${state.layout}`;
+  applyGalleryColumns();
+}
+
+function applyGalleryColumns() {
+  let columns = state.columns;
+  const width = window.innerWidth;
+  if (width < 700) columns = 2;
+  else if (width < 1000) columns = Math.min(columns, 4);
+  dom.gallery.style.setProperty('--gallery-cols', String(columns));
 }
 
 function bindDragAndDrop() {

@@ -58,6 +58,16 @@
               <option value="random">Shuffle</option>
             </select>
           </label>
+          <label class="select-wrap columns-wrap" id="columnsWrap" title="Gallery columns (may reduce on narrow screens)">
+            <select id="columnsSelect" aria-label="Gallery columns">
+              <option value="3">3 cols</option>
+              <option value="4">4 cols</option>
+              <option value="5">5 cols</option>
+              <option value="6">6 cols</option>
+              <option value="7">7 cols</option>
+              <option value="8">8 cols</option>
+            </select>
+          </label>
           <div class="segmented" role="group" aria-label="Layout">
             <button id="gridBtn" class="seg-btn" aria-label="Grid view"></button>
             <button id="listBtn" class="seg-btn" aria-label="List view"></button>
@@ -80,6 +90,7 @@
             <div class="view-actions" id="viewActions"></div>
           </div>
           <div class="filter-bar" id="filterBar" hidden></div>
+          <div class="folder-tiles" id="folderTiles" hidden></div>
           <div class="gallery grid" id="gallery"></div>
           <div class="gallery-empty" id="emptyState" hidden></div>
           <div class="list-footer" id="listFooter" hidden></div>

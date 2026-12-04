@@ -88,25 +88,140 @@ export const api = {
     const p = new URLSearchParams({ path, recursive: recursive ? '1' : '0' });
     return request(`/api/folders?${p.toString()}`, { method: 'DELETE' });
   },
+  moveFolder(path, targetParent) {
+    return request('/api/folders/move', { method: 'POST', body: { path, targetParent } });
+  },
+  deleteFiles(ids) {
+    return request('/api/files/delete', { method: 'POST', body: { ids } });
+  },
   moveFiles(ids, targetFolder) {
     return request('/api/files/move', { method: 'POST', body: { ids, targetFolder } });
   },
-  upload(file, folder) {
-    const p = new URLSearchParams();
-    if (folder) p.set('folder', folder);
-    return fetch(`/api/upload?${p.toString()}`, {
-      method: 'POST',
-      headers: {
-        'X-Filename': encodeURIComponent(file.name),
-        'Content-Type': file.type || 'application/octet-stream',
-      },
-      body: file,
-    }).then(async (res) => {
+  async upload(file, folder, { onProgress } = {}) {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let session = null;
+    let restarts = 0;
+    let started = false;
+    const abortSession = async () => {
+      if (!session) return;
+      const id = session.uploadId;
+      session = null;
+      try {
+        await fetch(`/api/upload/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      } catch {
+        // Best effort; stale temp data is cleaned up by the server.
+      }
+    };
+    const startSession = async () => {
+      const res = await fetch('/api/upload/init', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, Accept: 'application/json' },
+        body: JSON.stringify({ folder, name: file.name, size: file.size }),
+      });
       if (res.status === 401) window.location.replace('/login');
       const data = await res.json().catch(() => null);
-      if (!res.ok) throw new Error((data && data.error) || `Upload failed (${res.status})`);
+      if (!res.ok) throw new Error((data && data.error) || `Could not start the upload (${res.status}).`);
       return data;
-    });
+    };
+
+    try {
+      session = await startSession();
+      started = true;
+      let received = 0;
+      let failures = 0;
+      const maxChunk = session.chunkSize || 8 * 1024 * 1024;
+      let chunkSize = Math.min(2 * 1024 * 1024, maxChunk);
+
+      for (;;) {
+        if (received >= file.size) {
+          const res = await fetch(`/api/upload/${encodeURIComponent(session.uploadId)}/complete`, {
+            method: 'POST',
+            headers: { Accept: 'application/json' },
+          });
+          if (res.status === 401) window.location.replace('/login');
+          const data = await res.json().catch(() => null);
+          if (res.ok) return data;
+          if (res.status === 404 && restarts < 1) {
+            restarts++;
+            session = await startSession();
+            received = 0;
+            if (onProgress) onProgress(0, file.size);
+            continue;
+          }
+          if (res.status === 409 && data && Number.isFinite(Number(data.received))) {
+            received = Number(data.received);
+            continue;
+          }
+          throw new Error((data && data.error) || `Could not finish the upload (${res.status}).`);
+        }
+
+        const chunkSize = session.chunkSize || 8 * 1024 * 1024;
+        const end = Math.min(file.size, received + chunkSize);
+        const chunk = file.slice(received, end);
+        let res;
+        try {
+          res = await fetch(`/api/upload/${encodeURIComponent(session.uploadId)}?offset=${received}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/octet-stream', Accept: 'application/json' },
+            body: chunk,
+          });
+        } catch {
+          failures++;
+          if (failures > 6 || chunkSize <= 256 * 1024) {
+            const where = received > 0
+              ? `after ${received.toLocaleString()} bytes were accepted`
+              : 'before any data was accepted';
+            throw new Error(`The server or proxy closed the upload connection ${where}. This is usually an upload-size limit, a firewall/WAF rule, or a dropped network connection.`);
+          }
+          // Some proxies reject bodies above an unknown size. Back off and
+          // retry the same offset with a smaller chunk.
+          chunkSize = Math.max(256 * 1024, Math.floor(chunkSize / 2));
+          await wait(Math.min(4000, 400 * failures));
+          continue;
+        }
+
+        if (res.status === 401) window.location.replace('/login');
+        const data = await res.json().catch(() => null);
+
+        if (res.status === 404 && restarts < 1) {
+          restarts++;
+          session = await startSession();
+          received = 0;
+          failures = 0;
+          if (onProgress) onProgress(0, file.size);
+          continue;
+        }
+        if (res.status === 409 && data && Number.isFinite(Number(data.received))) {
+          received = Number(data.received);
+          failures = 0;
+          if (onProgress) onProgress(received, file.size);
+          continue;
+        }
+        if (!res.ok || !data || !Number.isFinite(Number(data.received))) {
+          throw new Error((data && data.error) || `Upload failed (${res.status}).`);
+        }
+
+        const next = Number(data.received);
+        if (next <= received) {
+          failures++;
+          if (failures > 6) throw new Error('The upload stalled. Try again.');
+          await wait(400 * failures);
+          continue;
+        }
+        received = next;
+        failures = 0;
+        if (chunkSize < maxChunk) chunkSize = Math.min(maxChunk, chunkSize * 2);
+        if (onProgress) onProgress(received, file.size);
+      }
+    } catch (err) {
+      await abortSession();
+      if (err instanceof TypeError) {
+        throw new Error(started
+          ? 'The connection was lost during the upload. Check your network, or the server/proxy upload limit, then try again.'
+          : 'Could not reach the server to start the upload. Check that the gallery is running and that any reverse proxy or firewall allows uploads.');
+      }
+      throw err;
+    }
   },
   getMembers() {
     return request('/api/members');
